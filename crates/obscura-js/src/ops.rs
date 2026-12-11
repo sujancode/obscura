@@ -581,6 +581,8 @@ pub struct ObscuraState {
     pub runtime_exception_counter: u64,
     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
     pub network_response_body_order: VecDeque<String>,
+    pub network_requests_sent: HashMap<String, SentRequest>,
+    pub network_request_sent_order: VecDeque<String>,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
     // just static DOM attributes, are listed (issue #301).
@@ -911,6 +913,8 @@ impl ObscuraState {
             runtime_exception_counter: 0,
             network_response_bodies: HashMap::new(),
             network_response_body_order: VecDeque::new(),
+            network_requests_sent: HashMap::new(),
+            network_request_sent_order: VecDeque::new(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
             pending_frames: Vec::new(),
@@ -1160,6 +1164,28 @@ pub(crate) fn record_network_completion(
     push_js_network_event(gs, event);
 }
 
+/// What a script-initiated request sent: the headers the page set and its body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SentRequest {
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+const MAX_REQUESTS_SENT: usize = 256;
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) fn record_request_sent(gs: &mut ObscuraState, request_id: &str, headers_json: &str, body: &[u8]) {
+    let headers: HashMap<String, String> = serde_json::from_str(headers_json).unwrap_or_default();
+    let body = body[..body.len().min(MAX_REQUEST_BODY_BYTES)].to_vec();
+    gs.network_requests_sent.insert(request_id.to_string(), SentRequest { headers, body });
+    gs.network_request_sent_order.push_back(request_id.to_string());
+    while gs.network_request_sent_order.len() > MAX_REQUESTS_SENT {
+        if let Some(oldest) = gs.network_request_sent_order.pop_front() {
+            gs.network_requests_sent.remove(&oldest);
+        }
+    }
+}
+
 fn push_js_network_event(gs: &mut ObscuraState, event: JsNetworkEvent) {
     gs.js_network_events.push(event);
     const MAX_JS_NETWORK_EVENTS: usize = 4096;
@@ -1208,6 +1234,21 @@ mod retained_body_tests {
         let body = state.network_response_bodies.remove("two").unwrap();
         assert_eq!(body.decoded().body, "AP+A");
         assert_eq!(body.into_bytes().unwrap(), [0, 255, 128]);
+    }
+
+    #[test]
+    fn a_sent_request_keeps_its_headers_and_body_and_the_oldest_go_first() {
+        let mut state = ObscuraState::new();
+        record_request_sent(&mut state, "fetch-1", r#"{"content-type":"application/json"}"#, br#"{"q":"oslo"}"#);
+        let sent = state.network_requests_sent.get("fetch-1").unwrap();
+        assert_eq!(sent.headers.get("content-type").map(String::as_str), Some("application/json"));
+        assert_eq!(sent.body, br#"{"q":"oslo"}"#);
+        for n in 2..=(MAX_REQUESTS_SENT + 1) {
+            record_request_sent(&mut state, &format!("fetch-{n}"), "not json", b"");
+        }
+        assert_eq!(state.network_requests_sent.len(), MAX_REQUESTS_SENT);
+        assert!(!state.network_requests_sent.contains_key("fetch-1"));
+        assert!(state.network_requests_sent.get("fetch-2").unwrap().headers.is_empty());
     }
 }
 
@@ -4882,6 +4923,7 @@ async fn fetch_url_inner(
         // The CDP resolver map spans pages and navigations on a connection.
         static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        record_request_sent(&mut gs, &request_id, &headers_json, &body);
         let itx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url) {
             gs.intercept_tx.clone()
         } else {

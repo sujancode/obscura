@@ -1662,6 +1662,16 @@ impl ObscuraJsRuntime {
             .map(CachedNetworkResponseBody::decoded)
     }
 
+    pub fn get_request_sent(&self, request_id: &str) -> Option<crate::ops::SentRequest> {
+        self.state.borrow().network_requests_sent.get(request_id).cloned()
+    }
+
+    pub fn take_requests_sent(&self) -> Vec<(String, crate::ops::SentRequest)> {
+        let mut state = self.state.borrow_mut();
+        let order = std::mem::take(&mut state.network_request_sent_order);
+        order.into_iter().filter_map(|id| state.network_requests_sent.remove(&id).map(|sent| (id, sent))).collect()
+    }
+
     pub fn get_network_response_body_raw(&self, request_id: &str) -> Option<(Vec<u8>, bool)> {
         self.state.borrow().network_response_bodies.get(request_id)?.raw_bytes()
     }

@@ -332,6 +332,7 @@ pub struct Page {
     pub network_events: Vec<NetworkEvent>,
     response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    requests_sent: std::collections::HashMap<String, obscura_js::ops::SentRequest>,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -1167,6 +1168,7 @@ impl Page {
             network_events: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            requests_sent: std::collections::HashMap::new(),
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -5328,6 +5330,11 @@ impl Page {
         Some(StoredResponseBody { body, base64_encoded })
     }
 
+    /// The headers a script set and the body it sent with a fetch()/XHR request.
+    pub fn get_request_sent(&self, request_id: &str) -> Option<obscura_js::ops::SentRequest> {
+        self.requests_sent.get(request_id).cloned().or_else(|| self.js.as_ref()?.get_request_sent(request_id))
+    }
+
     pub fn get_response_body_for_cdp(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
         self.response_bodies.get(request_id).map(CachedNetworkResponseBody::decoded).or_else(|| {
             self.js.as_ref()?.get_network_response_body(request_id)
@@ -5388,6 +5395,12 @@ impl Page {
         for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
             self.response_bodies.insert(id.clone(), body);
             self.response_body_order.push_back(id);
+        }
+        for (id, sent) in self.js.as_ref().unwrap().take_requests_sent() {
+            self.requests_sent.insert(id, sent);
+        }
+        if self.requests_sent.len() > max_entries * 2 {
+            self.requests_sent.clear();
         }
         while self.response_body_order.len() > max_entries {
             if let Some(oldest) = self.response_body_order.pop_front() {
